@@ -103,6 +103,34 @@ void *__wrap_realloc(void *ptr, size_t bytes) {
     return __real_realloc(ptr, bytes);
 }
 
+/* A regular file sequence needs constant metadata until the span fills.
+ * The first irregular member must preserve the old deadlines exactly. */
+static void regular_file(void) {
+    ttl_store *s = ttl_open(directory, 0, arena, hour);
+    assert(s);
+    uint64_t ids[1000];
+    struct ttl_stats pair, fill, uneven;
+    for (unsigned i = 0; i < 1000; ++i) {
+        at(i * 1000000U);
+        ids[i] = put(s, i, hour);
+        if (i == 1) assert(!ttl_stats(s, &pair));
+    }
+    assert(!ttl_stats(s, &fill) && fill.index_bytes == pair.index_bytes);
+    assert(fill.index_bytes <= 64 && fill.objects == 1000);
+    at(1000000001);
+    uint64_t extra = put(s, 1000, hour);
+    assert(!ttl_stats(s, &uneven));
+    assert(uneven.index_bytes == fill.index_bytes + 1024 * sizeof(uint32_t));
+    at(hour_ns + 999000000);
+    sweep(s, 1, 0);
+    check(s, ids[999], -1);
+    at(hour_ns + 1000000000);
+    check(s, extra, 1000);
+    at(hour_ns + 1000000001);
+    check(s, extra, -1);
+    ttl_close(s);
+}
+
 static void interrupted_conversion(void) {
     ttl_store *s = ttl_open(directory, 0, arena, hour);
     assert(s);
@@ -194,6 +222,7 @@ int main(void) {
     origin = now.tv_sec + 1;
     boundaries(0);
     boundaries(1);
+    regular_file();
     interrupted_conversion();
     shrink(0);
     shrink(1);

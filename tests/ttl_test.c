@@ -189,6 +189,32 @@ static void idle_expiry(const char *directory) {
     CHECK(spill_count(directory) == 0);
 }
 
+/* Each deadline must rearm the same live timer for the next member. No
+ * foreground PUT is available to advance the prefix between deadlines. */
+static void idle_prefix(const char *directory) {
+    ttl_store *store = ttl_open(directory, 0, file_limit, 0);
+    CHECK(store);
+    uint64_t ids[3];
+    for (unsigned i = 0; i < 3; ++i)
+        ids[i] = put(store, &sample[i], 1, 250 + i * 400);
+    for (unsigned i = 0; i < 3; ++i) {
+        struct ttl_stats stats;
+        for (int tries = 0; ; ++tries) {
+            CHECK(!ttl_stats(store, &stats));
+            if (stats.objects <= 2 - i) break;
+            CHECK(tries < 300);
+            pause_briefly();
+        }
+        expect_usage(store, 2 - i, 0, 2 - i);
+        unsigned char out;
+        uint32_t n;
+        REJECT(ttl_get(store, ids[i], &out, 1, &n), ENOENT);
+        if (i < 2) expect_bytes(store, ids[i + 1], &sample[i + 1], 1);
+    }
+    CHECK(spill_count(directory) == 0);
+    ttl_close(store);
+}
+
 static void index_capacity(const char *directory) {
     enum { limit = 65536 };
     ttl_store *store = ttl_open(directory, limit + 1, 0, 0);
@@ -220,6 +246,7 @@ int main(void) {
     unavailable_spill(directory);
     reuse_middle(directory);
     idle_expiry(directory);
+    idle_prefix(directory);
     CHECK(rmdir(directory) == 0);
     puts("PASS: TTL placement, bounded binary reads, spill recovery, reuse and idle expiry");
     return 0;
