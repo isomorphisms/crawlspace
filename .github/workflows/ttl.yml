@@ -24,6 +24,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -38,3 +39,8 @@ jobs:
         env:
           ICK: ${{ steps.ick.outputs.compiler }}
         run: make ttl-test
+      - name: Compare one-hour prices on the same host
+        env:
+          ICK: ${{ steps.ick.outputs.compiler }}
+        run: |
+          make ttl-compare

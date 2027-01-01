@@ -18,10 +18,17 @@
 
 enum { slots = 1024, quantum = 4096, ns_per_second = 1000000000 };
 
+struct payload {
+    uint32_t length;
+    unsigned char bytes[];
+};
+
 struct object {
     uint64_t id, deadline;
-    unsigned char *ram; /* NULL for a file extent */
-    uint32_t offset, length;
+    union {
+        struct payload *ram;
+        struct { uint32_t offset, length; };
+    };
 };
 
 struct ttl_store {
@@ -34,7 +41,7 @@ struct ttl_store {
     struct ttl_stats usage;
     /* Sorted file extents, followed by memory objects. */
     struct object *objects;
-    uint32_t capacity;
+    uint32_t capacity, files;
 };
 
 static int reject(int error) {
@@ -74,23 +81,25 @@ static void release_unused(ttl_store *s) {
 
 /* Compact metadata only. Surviving bytes never move. */
 static uint64_t expire(ttl_store *s, uint64_t now) {
-    uint32_t kept = 0;
+    uint32_t kept = 0, files = 0;
     uint64_t next = 0;
     for (uint32_t i = 0; i < s->usage.objects; ++i) {
         struct object *o = &s->objects[i];
         if (now >= o->deadline) {
-            if (o->ram) {
+            if (i >= s->files) {
+                s->usage.ram_bytes -= o->ram->length;
                 free(o->ram);
-                s->usage.ram_bytes -= o->length;
             } else {
                 s->usage.file_bytes -= o->length;
             }
         } else {
+            if (i < s->files) ++files;
             if (!next || o->deadline < next) next = o->deadline;
             if (kept != i) s->objects[kept] = *o;
             ++kept;
         }
     }
+    s->files = files;
     s->usage.objects = kept;
     release_unused(s);
     return next;
@@ -214,7 +223,7 @@ static int stage_file(ttl_store *s, struct object *o, const void *data,
                       uint32_t *index) {
     uint32_t i = 0;
     uint32_t offset = 0;
-    while (i < s->usage.objects && !s->objects[i].ram) {
+    while (i < s->files) {
         const struct object *live = &s->objects[i];
         if (live->offset - offset >= o->length) break;
         offset = live->offset + live->length;
@@ -262,15 +271,27 @@ static int put_locked(ttl_store *s, const void *data, uint32_t bytes,
         s->objects = objects;
         s->capacity = capacity;
     }
-    struct object o = {.length = bytes};
+    struct object o = {0};
+    struct payload *ram = NULL;
     uint32_t index = s->usage.objects;
     if ((!s->file_limit || lifetime_ms <= s->threshold) &&
         bytes <= s->ram_limit - s->usage.ram_bytes) {
-        o.ram = malloc(bytes);
-        if (o.ram) memcpy(o.ram, data, bytes);
-        else if (!s->file_limit) goto fail;
+        size_t size;
+        if (__builtin_add_overflow(sizeof(*ram), bytes, &size)) {
+            errno = ENOMEM;
+            goto fail;
+        }
+        ram = malloc(size);
+        if (ram) {
+            ram->length = bytes;
+            memcpy(ram->bytes, data, bytes);
+            o.ram = ram;
+        } else if (!s->file_limit) goto fail;
     }
-    if (!o.ram && stage_file(s, &o, data, &index) < 0) goto fail;
+    if (!ram) {
+        o.length = bytes;
+        if (stage_file(s, &o, data, &index) < 0) goto fail;
+    }
     if (boot_ns(&now) < 0) goto fail;
     o.deadline = now + (uint64_t)lifetime_ms * 1000000;
     if ((!s->armed || o.deadline < s->armed) && set_deadline(s, o.deadline) < 0)
@@ -282,14 +303,17 @@ static int put_locked(ttl_store *s, const void *data, uint32_t bytes,
                 (s->usage.objects - index) * sizeof(o));
     s->objects[index] = o;
     ++s->usage.objects;
-    if (o.ram) s->usage.ram_bytes += bytes;
-    else s->usage.file_bytes += bytes;
+    if (ram) s->usage.ram_bytes += bytes;
+    else {
+        ++s->files;
+        s->usage.file_bytes += bytes;
+    }
     *id = o.id;
     return 0;
 
 fail: {
         int error = errno;
-        free(o.ram);
+        free(ram);
         release_unused(s);
         return reject(error);
     }
@@ -313,10 +337,11 @@ static int get_locked(ttl_store *s, uint64_t id, void *out,
         uint64_t now;
         if (boot_ns(&now) < 0) return -1;
         if (now >= o->deadline) return reject(ENOENT);
-        if (capacity < o->length) return reject(EMSGSIZE);
-        if (o->ram) memcpy(out, o->ram, o->length);
+        uint32_t size = i < s->files ? o->length : o->ram->length;
+        if (capacity < size) return reject(EMSGSIZE);
+        if (i >= s->files) memcpy(out, o->ram->bytes, size);
         else if (transfer(s->file, o, NULL, out) < 0) return -1;
-        *bytes = o->length;
+        *bytes = size;
         return 0;
     }
     return reject(ENOENT);
@@ -336,7 +361,8 @@ int ttl_stats(ttl_store *s, struct ttl_stats *out) {
     pthread_mutex_lock(&s->lock);
     int error = s->error;
     *out = s->usage;
-    out->index_bytes = (uint32_t)(s->capacity * sizeof(struct object));
+    out->index_bytes = (uint32_t)(s->capacity * sizeof(struct object) +
+                                  (s->usage.objects - s->files) * sizeof(struct payload));
     pthread_mutex_unlock(&s->lock);
     return error ? reject(error) : 0;
 }
