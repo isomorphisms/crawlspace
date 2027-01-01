@@ -190,12 +190,13 @@ static void idle_expiry(const char *directory) {
 }
 
 static void index_capacity(const char *directory) {
-    ttl_store *store = ttl_open(directory, 8192, 0, 0);
+    enum { limit = 65536 };
+    ttl_store *store = ttl_open(directory, limit + 1, 0, 0);
     CHECK(store);
-    uint64_t ids[1024];
+    static uint64_t ids[limit];
     struct ttl_stats usage;
     CHECK(!ttl_stats(store, &usage) && usage.index_bytes == 0);
-    for (size_t i = 0; i < 1024; ++i) {
+    for (size_t i = 0; i < limit; ++i) {
         unsigned char value = (unsigned char)i;
         ids[i] = put(store, &value, 1, long_life);
         if (i) CHECK(ids[i] > ids[i - 1]);
@@ -203,8 +204,8 @@ static void index_capacity(const char *directory) {
     }
     uint64_t extra;
     REJECT(ttl_put(store, sample, 1, long_life, &extra), ENOSPC);
-    expect_usage(store, 1024, 1024, 0);
-    for (size_t i = 0; i < 1024; ++i) {
+    expect_usage(store, limit, limit, 0);
+    for (size_t i = 0; i < limit; ++i) {
         unsigned char value = (unsigned char)i;
         expect_bytes(store, ids[i], &value, 1);
     }

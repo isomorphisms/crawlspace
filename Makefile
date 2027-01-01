@@ -47,6 +47,8 @@ ttl-test: ttl
 	$(TTL_CC) tests/ttl_worker_test.c -o $(HOST_BUILD)/ttl_worker_test
 	$(HOST_BUILD)/ttl_test
 	$(HOST_BUILD)/ttl_fault_test
+	$(TTL_CC) $(TTL_LIB) tests/ttl_span_test.c -Wl,--wrap=clock_gettime -o $(HOST_BUILD)/ttl_span_test
+	$(HOST_BUILD)/ttl_span_test
 	timeout 15 $(HOST_BUILD)/ttl_worker_test "$(abspath $(HOST_BUILD)/ttl_worker)"
 	$(TTL_CC) -Dmain=ttl_worker_main -c src/ttl_worker.c -o $(HOST_BUILD)/ttl_worker_main.o
 	$(TTL_CC) $(TTL_LIB) $(HOST_BUILD)/ttl_worker_main.o tests/ttl_prices.c -Wl,--wrap=clock_gettime,--wrap=ttl_open,--wrap=ttl_stats -o $(HOST_BUILD)/ttl_prices
@@ -67,4 +69,6 @@ ttl-bench: | $(HOST_BUILD)
 ttl-compare: | $(HOST_BUILD)
 	git show d18924ca05c9dca4f4f3083c639fca816bbd836b:src/ttl.c > $(HOST_BUILD)/ttl_base.c
 	$(MAKE) ttl-bench TTL_SOURCE=$(HOST_BUILD)/ttl_base.c
+	git show dc7ce386714a718a438873cad50b5236d431dac5:src/ttl.c > $(HOST_BUILD)/ttl_union.c
+	$(MAKE) ttl-bench TTL_SOURCE=$(HOST_BUILD)/ttl_union.c
 	$(MAKE) ttl-bench

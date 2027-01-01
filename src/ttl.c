@@ -16,18 +16,28 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { slots = 1024, quantum = 4096, ns_per_second = 1000000000 };
-
-struct payload {
-    uint32_t length;
-    unsigned char bytes[];
+enum {
+    max_objects = 65536, max_span = 1024,
+    quantum = 4096, ns_per_second = 1000000000
 };
 
-struct object {
+/* Within a span, consecutive IDs have equal lengths, consecutive file
+ * offsets (if spilled), and nondecreasing deadlines. The first deadline
+ * is absolute. Never quantize a difference to make it fit. */
+struct series {
+    uint32_t offset, step_ns;
+    uint32_t *delta_ns; /* NULL while deadline[i] = deadline[0] + i * step */
+    unsigned char *ram[]; /* no pointers for a file span */
+};
+
+struct span {
     uint64_t id, deadline;
+    uint32_t length;
+    uint16_t count, capacity;
     union {
-        struct payload *ram;
-        struct { uint32_t offset, length; };
+        unsigned char *ram; /* single RAM object */
+        uint32_t offset;    /* single file object */
+        struct series *many;
     };
 };
 
@@ -39,9 +49,9 @@ struct ttl_store {
     uint32_t ram_limit, file_limit, threshold;
     uint64_t last_id, armed;
     struct ttl_stats usage;
-    /* Sorted file extents, followed by memory objects. */
-    struct object *objects;
-    uint32_t capacity, files;
+    /* Sorted file spans occupy [0, files), followed by RAM spans. */
+    struct span *spans;
+    uint32_t files, used, capacity;
 };
 
 static int reject(int error) {
@@ -66,10 +76,76 @@ static int set_deadline(ttl_store *s, uint64_t deadline) {
     return 0;
 }
 
+static uint32_t file_start(const struct span *r) {
+    return r->count == 1 ? r->offset : r->many->offset;
+}
+
+static uint64_t deadline_at(const struct span *r, uint32_t i) {
+    if (!i) return r->deadline;
+    const struct series *m = r->many;
+    return r->deadline + (m->delta_ns ? m->delta_ns[i] : (uint64_t)i * m->step_ns);
+}
+
+static size_t series_size(int ram, uint32_t capacity) {
+    return sizeof(struct series) + (ram ? capacity * sizeof(unsigned char *) : 0);
+}
+
+static void free_series(struct series *m) {
+    free(m->delta_ns);
+    free(m);
+}
+
+/* Extend only the physical predecessor, and only if its last ID is also
+ * the last ID issued. A failed allocation leaves the old span intact.
+ * A later (or equal) deadline never requires an earlier timer. */
+static int extend(struct span *r, const struct span *item, int ram) {
+    uint32_t n = r->count;
+    if (n == max_span || item->id - r->id != n || item->length != r->length ||
+        (!ram && file_start(r) + n * r->length != item->offset) ||
+        item->deadline < deadline_at(r, n - 1) ||
+        item->deadline - r->deadline > UINT32_MAX) return 0;
+
+    uint32_t delta = (uint32_t)(item->deadline - r->deadline);
+    struct series *old = n == 1 ? NULL : r->many;
+    uint32_t capacity = n == r->capacity ? 2 * n : r->capacity;
+    struct series *m = old;
+    if (!old || (ram && capacity != r->capacity)) {
+        m = malloc(series_size(ram, capacity));
+        if (!m) return 0;
+        if (old) memcpy(m, old, series_size(ram, n));
+        else {
+            m->offset = ram ? 0 : r->offset;
+            m->step_ns = delta;
+            m->delta_ns = NULL;
+            if (ram) m->ram[0] = r->ram;
+        }
+    }
+    if (m->delta_ns || (uint64_t)n * m->step_ns != delta) {
+        if (!m->delta_ns || capacity != r->capacity) {
+            uint32_t *deltas = malloc(capacity * sizeof(*deltas));
+            if (!deltas) {
+                if (m != old) free(m);
+                return 0;
+            }
+            for (uint32_t i = 0; i < n; ++i)
+                deltas[i] = (uint32_t)(deadline_at(r, i) - r->deadline);
+            free(m->delta_ns);
+            m->delta_ns = deltas;
+        }
+        m->delta_ns[n] = delta;
+    }
+    if (ram) m->ram[n] = item->ram;
+    if (m != old) free(old);
+    r->many = m;
+    r->capacity = (uint16_t)capacity;
+    ++r->count;
+    return 1;
+}
+
 static void release_unused(ttl_store *s) {
-    if (!s->usage.objects) {
-        free(s->objects);
-        s->objects = NULL;
+    if (!s->used) {
+        free(s->spans);
+        s->spans = NULL;
         s->capacity = 0;
     }
     if (s->file >= 0 && s->usage.file_bytes == 0) {
@@ -79,28 +155,62 @@ static void release_unused(ttl_store *s) {
     }
 }
 
-/* Compact metadata only. Surviving bytes never move. */
+/* Only a prefix can be due. Rebase the surviving IDs, deadlines and
+ * locations together. Never move live payloads or reuse an old ID. */
+static uint32_t expire_prefix(struct span *r, int ram, uint64_t now) {
+    if (r->deadline > now) return 0;
+    if (r->count == 1) {
+        if (ram) free(r->ram);
+        r->count = 0;
+        return 1;
+    }
+    struct series *m = r->many;
+    uint32_t expired = 0;
+    while (expired < r->count && deadline_at(r, expired) <= now) {
+        if (ram) free(m->ram[expired]);
+        ++expired;
+    }
+    uint32_t left = r->count - expired;
+    if (left) {
+        r->id += expired;
+        r->deadline = deadline_at(r, expired);
+        if (!ram) m->offset += expired * r->length;
+        if (left == 1) {
+            if (ram) r->ram = m->ram[expired];
+            else r->offset = m->offset;
+            r->capacity = 1;
+        } else {
+            if (ram) memmove(m->ram, m->ram + expired, left * sizeof(*m->ram));
+            if (m->delta_ns) {
+                uint32_t base = m->delta_ns[expired];
+                for (uint32_t i = 0; i < left; ++i)
+                    m->delta_ns[i] = m->delta_ns[i + expired] - base;
+            }
+        }
+    }
+    if (left < 2) free_series(m);
+    r->count = (uint16_t)left;
+    return expired;
+}
+
 static uint64_t expire(ttl_store *s, uint64_t now) {
     uint32_t kept = 0, files = 0;
     uint64_t next = 0;
-    for (uint32_t i = 0; i < s->usage.objects; ++i) {
-        struct object *o = &s->objects[i];
-        if (now >= o->deadline) {
-            if (i >= s->files) {
-                s->usage.ram_bytes -= o->ram->length;
-                free(o->ram);
-            } else {
-                s->usage.file_bytes -= o->length;
-            }
-        } else {
-            if (i < s->files) ++files;
-            if (!next || o->deadline < next) next = o->deadline;
-            if (kept != i) s->objects[kept] = *o;
-            ++kept;
-        }
+    for (uint32_t i = 0; i < s->used; ++i) {
+        struct span *r = &s->spans[i];
+        int ram = i >= s->files;
+        uint32_t expired = expire_prefix(r, ram, now);
+        s->usage.objects -= expired;
+        if (ram) s->usage.ram_bytes -= expired * r->length;
+        else s->usage.file_bytes -= expired * r->length;
+        if (!r->count) continue;
+        if (!ram) ++files;
+        if (!next || r->deadline < next) next = r->deadline;
+        if (kept != i) s->spans[kept] = *r;
+        ++kept;
     }
+    s->used = kept;
     s->files = files;
-    s->usage.objects = kept;
     release_unused(s);
     return next;
 }
@@ -202,12 +312,13 @@ static int spill_file(const char *directory) {
     return fd;
 }
 
-static int transfer(int fd, const struct object *o, const void *input, void *output) {
+static int transfer(int fd, uint32_t offset, uint32_t length,
+                    const void *input, void *output) {
     uint32_t done = 0;
-    while (done < o->length) {
-        size_t n = o->length - done;
+    while (done < length) {
+        size_t n = length - done;
         if (n > 65536) n = 65536;
-        off_t pos = (off_t)o->offset + done;
+        off_t pos = (off_t)offset + done;
         ssize_t count = input
             ? pwrite(fd, (const unsigned char *)input + done, n, pos)
             : pread(fd, (unsigned char *)output + done, n, pos);
@@ -219,14 +330,15 @@ static int transfer(int fd, const struct object *o, const void *input, void *out
     return 0;
 }
 
-static int stage_file(ttl_store *s, struct object *o, const void *data,
+static int stage_file(ttl_store *s, struct span *o, const void *data,
                       uint32_t *index) {
     uint32_t i = 0;
     uint32_t offset = 0;
     while (i < s->files) {
-        const struct object *live = &s->objects[i];
-        if (live->offset - offset >= o->length) break;
-        offset = live->offset + live->length;
+        const struct span *live = &s->spans[i];
+        uint32_t start = file_start(live);
+        if (start - offset >= o->length) break;
+        offset = start + live->length * live->count;
         ++i;
     }
     if (o->length > s->file_limit - offset) return reject(ENOSPC);
@@ -250,7 +362,29 @@ static int stage_file(ttl_store *s, struct object *o, const void *data,
         return reject(saved);
     }
     s->usage.reserved_bytes = (uint32_t)grown;
-    return transfer(s->file, o, data, NULL);
+    return transfer(s->file, offset, o->length, data, NULL);
+}
+
+/* Reserve the ordered slot only if we could not extend a span. */
+static int insert(ttl_store *s, uint32_t index, const struct span *item, int ram) {
+    if (index > (ram ? s->files : 0) && extend(&s->spans[index - 1], item, ram))
+        return 0;
+    if (s->used == s->capacity) {
+        uint32_t capacity = s->capacity ? 2 * s->capacity : 1;
+        struct span *spans = realloc(s->spans, capacity * sizeof(*spans));
+        if (!spans) return -1;
+        s->spans = spans;
+        s->capacity = capacity;
+    }
+    if ((!s->armed || item->deadline < s->armed) && set_deadline(s, item->deadline) < 0)
+        return -1;
+    if (index < s->used)
+        memmove(&s->spans[index + 1], &s->spans[index],
+                (s->used - index) * sizeof(*item));
+    s->spans[index] = *item;
+    ++s->used;
+    if (!ram) ++s->files;
+    return 0;
 }
 
 /* Caller holds lock. Only publish the record after copying and arming. */
@@ -259,56 +393,34 @@ static int put_locked(ttl_store *s, const void *data, uint32_t bytes,
     if (s->error) return reject(s->error);
     uint64_t now;
     if (boot_ns(&now) < 0) return -1;
-    if (s->armed && now >= s->armed) expire(s, now);
-    if (s->usage.objects == slots) return reject(ENOSPC);
+    if (s->armed && now >= s->armed && set_deadline(s, expire(s, now)) < 0)
+        return -1;
+    if (s->usage.objects == max_objects) return reject(ENOSPC);
     if (s->last_id == UINT64_MAX) return reject(EOVERFLOW);
 
-    /* Grow only for live objects. A packed batch needs one slot. */
-    if (s->usage.objects == s->capacity) {
-        uint32_t capacity = s->capacity ? 2 * s->capacity : 1;
-        struct object *objects = realloc(s->objects, capacity * sizeof(*objects));
-        if (!objects) return -1;
-        s->objects = objects;
-        s->capacity = capacity;
-    }
-    struct object o = {0};
-    struct payload *ram = NULL;
-    uint32_t index = s->usage.objects;
+    struct span item = {.id = s->last_id + 1, .length = bytes, .count = 1, .capacity = 1};
+    uint32_t index = s->used;
+    unsigned char *ram = NULL;
     if ((!s->file_limit || lifetime_ms <= s->threshold) &&
         bytes <= s->ram_limit - s->usage.ram_bytes) {
-        size_t size;
-        if (__builtin_add_overflow(sizeof(*ram), bytes, &size)) {
-            errno = ENOMEM;
-            goto fail;
-        }
-        ram = malloc(size);
-        if (ram) {
-            ram->length = bytes;
-            memcpy(ram->bytes, data, bytes);
-            o.ram = ram;
-        } else if (!s->file_limit) goto fail;
+        ram = malloc(bytes);
+        if (ram) memcpy(ram, data, bytes);
+        else if (!s->file_limit) return -1;
     }
-    if (!ram) {
-        o.length = bytes;
-        if (stage_file(s, &o, data, &index) < 0) goto fail;
-    }
+    if (ram) item.ram = ram;
+    else if (stage_file(s, &item, data, &index) < 0) goto fail;
     if (boot_ns(&now) < 0) goto fail;
-    o.deadline = now + (uint64_t)lifetime_ms * 1000000;
-    if ((!s->armed || o.deadline < s->armed) && set_deadline(s, o.deadline) < 0)
+    uint64_t duration = (uint64_t)lifetime_ms * 1000000;
+    if (now > UINT64_MAX - duration) {
+        errno = EOVERFLOW;
         goto fail;
-
-    o.id = ++s->last_id;
-    if (index < s->usage.objects)
-        memmove(&s->objects[index + 1], &s->objects[index],
-                (s->usage.objects - index) * sizeof(o));
-    s->objects[index] = o;
+    }
+    item.deadline = now + duration;
+    if (insert(s, index, &item, ram != NULL) < 0) goto fail;
     ++s->usage.objects;
     if (ram) s->usage.ram_bytes += bytes;
-    else {
-        ++s->files;
-        s->usage.file_bytes += bytes;
-    }
-    *id = o.id;
+    else s->usage.file_bytes += bytes;
+    *id = ++s->last_id;
     return 0;
 
 fail: {
@@ -331,17 +443,19 @@ int ttl_put(ttl_store *s, const void *data, uint32_t bytes,
 static int get_locked(ttl_store *s, uint64_t id, void *out,
                       uint32_t capacity, uint32_t *bytes) {
     if (s->error) return reject(s->error);
-    for (uint32_t i = 0; i < s->usage.objects; ++i) {
-        const struct object *o = &s->objects[i];
-        if (o->id != id) continue;
+    for (uint32_t i = 0; i < s->used; ++i) {
+        const struct span *r = &s->spans[i];
+        if (id < r->id || id - r->id >= r->count) continue;
+        uint32_t j = (uint32_t)(id - r->id);
         uint64_t now;
         if (boot_ns(&now) < 0) return -1;
-        if (now >= o->deadline) return reject(ENOENT);
-        uint32_t size = i < s->files ? o->length : o->ram->length;
-        if (capacity < size) return reject(EMSGSIZE);
-        if (i >= s->files) memcpy(out, o->ram->bytes, size);
-        else if (transfer(s->file, o, NULL, out) < 0) return -1;
-        *bytes = size;
+        if (now >= deadline_at(r, j)) return reject(ENOENT);
+        if (capacity < r->length) return reject(EMSGSIZE);
+        if (i >= s->files) {
+            memcpy(out, r->count == 1 ? r->ram : r->many->ram[j], r->length);
+        } else if (transfer(s->file, file_start(r) + j * r->length,
+                            r->length, NULL, out) < 0) return -1;
+        *bytes = r->length;
         return 0;
     }
     return reject(ENOENT);
@@ -361,8 +475,14 @@ int ttl_stats(ttl_store *s, struct ttl_stats *out) {
     pthread_mutex_lock(&s->lock);
     int error = s->error;
     *out = s->usage;
-    out->index_bytes = (uint32_t)(s->capacity * sizeof(struct object) +
-                                  (s->usage.objects - s->files) * sizeof(struct payload));
+    size_t index = s->capacity * sizeof(struct span);
+    for (uint32_t i = 0; i < s->used; ++i) {
+        const struct span *r = &s->spans[i];
+        if (r->count == 1) continue;
+        index += series_size(i >= s->files, r->capacity);
+        if (r->many->delta_ns) index += r->capacity * sizeof(uint32_t);
+    }
+    out->index_bytes = (uint32_t)index;
     pthread_mutex_unlock(&s->lock);
     return error ? reject(error) : 0;
 }
