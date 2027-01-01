@@ -77,15 +77,17 @@ esac
 case $daemon_uid in 0|2000) ;; *) fail "unexpected daemon UID: $daemon_uid" ;; esac
 [ "$daemon_role" = native-command-bridge ] ||     fail "unexpected daemon role: $daemon_role"
 
+[ "$("$crawlspace" --build-id)" = "$build_id" ] || fail 'client and daemon builds differ'
+
 tmp=${TMPDIR:-"$HOME/.cache"}
 mkdir -p "$tmp"
-first_out=$tmp/crawlspace-longview-first.$.out
-first_err=$tmp/crawlspace-longview-first.$.err
-second_out=$tmp/crawlspace-longview-second.$.out
-second_err=$tmp/crawlspace-longview-second.$.err
-absence=$tmp/crawlspace-longview-absence.$.out
-bounded_tmp=$tmp/crawlspace-longview-bounded.$.out
-bounded_err=$tmp/crawlspace-longview-bounded.$.err
+first_out=$tmp/crawlspace-longview-first.$$.out
+first_err=$tmp/crawlspace-longview-first.$$.err
+second_out=$tmp/crawlspace-longview-second.$$.out
+second_err=$tmp/crawlspace-longview-second.$$.err
+absence=$tmp/crawlspace-longview-absence.$$.out
+bounded_tmp=$tmp/crawlspace-longview-bounded.$$.out
+bounded_err=$tmp/crawlspace-longview-bounded.$$.err
 trap 'rm -f "$first_out" "$first_err" "$second_out" "$second_err" "$absence" "$bounded_tmp" "$bounded_err"' EXIT HUP INT TERM
 
 printf '%s\n' 'phase=bounded-semantics'

@@ -446,7 +446,7 @@ static void run_request(int connection,
 static uint64_t monotonic_milliseconds(void) {
     struct timespec value;
     if (clock_gettime(CLOCK_MONOTONIC, &value) < 0) {
-        return 0;
+        return UINT64_MAX;
     }
     return (uint64_t)value.tv_sec * 1000u +
            (uint64_t)value.tv_nsec / 1000000u;
@@ -555,14 +555,14 @@ static void bounded_run_request(int connection,
     if (arguments[0][0] != '/') {
         static const unsigned char message[] =
             "crawlspace: command must be an absolute path\n";
-        write_bounded_response(connection, 0, 126,
-                               NULL, 0,
-                               message, (uint32_t)(sizeof(message) - 1));
+        uint32_t length = (uint32_t)(sizeof(message) - 1);
+        if (length > stderr_limit) length = stderr_limit;
+        write_bounded_response(connection, 0, 126, NULL, 0, message, length);
         free_arguments(arguments, argument_count);
         return;
     }
 
-    int stdout_pipe[2];
+    int stdout_pipe[2] = {-1, -1};
     int stderr_pipe[2];
     if (pipe(stdout_pipe) < 0 || pipe(stderr_pipe) < 0) {
         if (stdout_pipe[0] >= 0) close(stdout_pipe[0]);
@@ -572,7 +572,8 @@ static void bounded_run_request(int connection,
         return;
     }
 
-    pid_t child = fork();
+    uint64_t start_ms = monotonic_milliseconds();
+    pid_t child = start_ms == UINT64_MAX ? -1 : fork();
     if (child < 0) {
         close(stdout_pipe[0]);
         close(stdout_pipe[1]);
@@ -643,34 +644,32 @@ static void bounded_run_request(int connection,
     int stderr_open = 1;
     int child_done = 0;
     int child_status = 0;
-    uint64_t start_ms = monotonic_milliseconds();
+    int failed = 0;
     uint64_t deadline_ms = start_ms + timeout_ms;
 
     while (stdout_open || stderr_open || !child_done) {
-        uint64_t now_ms = monotonic_milliseconds();
-        if (!child_done && !(flags & BOUNDED_TIMED_OUT) &&
-            now_ms >= deadline_ms) {
-            kill(child, SIGKILL);
-            flags |= BOUNDED_TIMED_OUT;
-        }
-
         if (!child_done) {
             pid_t waited = waitpid(child, &child_status, WNOHANG);
             if (waited == child) {
                 child_done = 1;
+                if (!stdout_open && !stderr_open) break;
             } else if (waited < 0 && errno != EINTR) {
+                /* We no longer have evidence that this PID is ours. */
                 child_done = 1;
-                child_status = 0;
+                failed = 1;
+                break;
             }
         }
 
-        if (!stdout_open && !stderr_open) {
-            if (!child_done) {
-                while (waitpid(child, &child_status, 0) < 0 &&
-                       errno == EINTR) {
-                }
-                child_done = 1;
-            }
+        /* A command may close its streams before exiting, or exit while a
+           descendant still holds a pipe. Both waits share one deadline. */
+        uint64_t now_ms = monotonic_milliseconds();
+        if (now_ms == UINT64_MAX) {
+            failed = 1;
+            break;
+        }
+        if (now_ms >= deadline_ms) {
+            flags |= BOUNDED_TIMED_OUT;
             break;
         }
 
@@ -690,24 +689,14 @@ static void bounded_run_request(int connection,
             which[count++] = 2;
         }
 
-        int poll_timeout = 50;
-        if (!child_done && !(flags & BOUNDED_TIMED_OUT)) {
-            now_ms = monotonic_milliseconds();
-            uint64_t remaining =
-                now_ms >= deadline_ms ? 0 : deadline_ms - now_ms;
-            if (remaining < (uint64_t)poll_timeout) {
-                poll_timeout = (int)remaining;
-            }
-        }
-
-        int ready;
-        do {
-            ready = poll(fds, count, poll_timeout);
-        } while (ready < 0 && errno == EINTR);
+        int poll_timeout = (int)(deadline_ms - now_ms);
+        /* With no streams left, periodically recheck the direct child. */
+        if (count == 0 && poll_timeout > 10) poll_timeout = 10;
+        int ready = poll(fds, count, poll_timeout);
         if (ready < 0) {
-            kill(child, SIGKILL);
-            flags |= BOUNDED_TIMED_OUT;
-            continue;
+            if (errno == EINTR) continue;
+            failed = 1;
+            break;
         }
 
         for (nfds_t i = 0; i < count; i++) {
@@ -715,7 +704,8 @@ static void bounded_run_request(int connection,
                 continue;
             }
             int fd = fds[i].fd;
-            for (;;) {
+            /* A full pipe must not starve the other stream or the clock. */
+            for (int chunks = 0; chunks < 4; ++chunks) {
                 unsigned char chunk[4096];
                 ssize_t bytes = read(fd, chunk, sizeof(chunk));
                 if (bytes == 0) {
@@ -727,9 +717,7 @@ static void bounded_run_request(int connection,
                 if (bytes < 0) {
                     if (errno == EINTR) continue;
                     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                    close(fd);
-                    if (which[i] == 1) stdout_open = 0;
-                    else stderr_open = 0;
+                    failed = 1;
                     break;
                 }
 
@@ -753,12 +741,12 @@ static void bounded_run_request(int connection,
                 }
             }
         }
+        if (failed) break;
     }
 
-    if (!child_done) {
-        while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {
-        }
-    }
+    if (stdout_open) close(stdout_pipe[0]);
+    if (stderr_open) close(stderr_pipe[0]);
+    if (!child_done && kill(child, SIGKILL) < 0 && errno != ESRCH) failed = 1;
 
     uint32_t exit_status = 125;
     if (flags & BOUNDED_TIMED_OUT) {
@@ -769,13 +757,22 @@ static void bounded_run_request(int connection,
         exit_status = (uint32_t)(128 + WTERMSIG(child_status));
     }
 
-    write_bounded_response(connection, flags, exit_status,
-                           stdout_buffer, stdout_used,
-                           stderr_buffer, stderr_used);
+    if (failed) {
+        write_bounded_status(connection, BOUNDED_INTERNAL_ERROR);
+    } else {
+        write_bounded_response(connection, flags, exit_status,
+                               stdout_buffer, stdout_used,
+                               stderr_buffer, stderr_used);
+    }
 
     free(stdout_buffer);
     free(stderr_buffer);
     free_arguments(arguments, argument_count);
+    /* Let the caller receive timeout before waiting for signal delivery. */
+    if (!child_done) {
+        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {
+        }
+    }
 }
 
 static void discovery_request(int connection,
@@ -1360,6 +1357,17 @@ static int parse_u32_argument(const char *text,
     return 1;
 }
 
+static int bounded_response_error(int connection) {
+    int idle = timed_out();
+    close(connection);
+    if (idle) {
+        fprintf(stderr, "crawlspace: bounded response timed out\n");
+        return 125;
+    }
+    fprintf(stderr, "crawlspace: malformed bounded response\n");
+    return 65;
+}
+
 static int bounded_run_client(int argument_count, char **arguments) {
     if (argument_count < 4) {
         return 2;
@@ -1379,14 +1387,23 @@ static int bounded_run_client(int argument_count, char **arguments) {
 
     int remote_argument_count = argument_count - 3;
     char **remote_arguments = arguments + 3;
+    if (remote_arguments[0][0] != '/') {
+        fprintf(stderr, "crawlspace: command must be an absolute path\n");
+        return 126;
+    }
 
     unsigned char token[MAX_TOKEN_BYTES];
     size_t token_bytes =
         load_token(client_token_path(), token, sizeof(token));
-    int connection = open_client_connection(configured_port(),
-                                            parse_timeout_ms(), 0, 0);
+    int transport_ms = parse_timeout_ms();
+    int connection = open_client_connection(configured_port(), transport_ms, 0, 0);
     if (connection < 0) {
         return -connection;
+    }
+    /* An idle transport is distinct from a server-reported worker timeout. */
+    if (set_socket_timeout(connection, transport_ms + (int)timeout_ms) < 0) {
+        close(connection);
+        return 125;
     }
 
     if (write_all(connection, bounded_run_magic,
@@ -1415,12 +1432,11 @@ static int bounded_run_client(int argument_count, char **arguments) {
 
     unsigned char magic[sizeof(bounded_response_magic)];
     uint32_t status;
+    errno = 0;
     if (read_all(connection, magic, sizeof(magic)) != 1 ||
         memcmp(magic, bounded_response_magic, sizeof(magic)) != 0 ||
         read_u32(connection, &status) != 1) {
-        close(connection);
-        fprintf(stderr, "crawlspace: malformed bounded response\n");
-        return 65;
+        return bounded_response_error(connection);
     }
 
     if (status == BOUNDED_DENIED) {
@@ -1453,9 +1469,7 @@ static int bounded_run_client(int argument_count, char **arguments) {
         read_u32(connection, &exit_status) != 1 ||
         read_u32(connection, &stdout_bytes) != 1 ||
         stdout_bytes > stdout_limit) {
-        close(connection);
-        fprintf(stderr, "crawlspace: malformed bounded response\n");
-        return 65;
+        return bounded_response_error(connection);
     }
 
     unsigned char buffer[4096];
@@ -1473,9 +1487,7 @@ static int bounded_run_client(int argument_count, char **arguments) {
     uint32_t stderr_bytes;
     if (read_u32(connection, &stderr_bytes) != 1 ||
         stderr_bytes > stderr_limit) {
-        close(connection);
-        fprintf(stderr, "crawlspace: malformed bounded response\n");
-        return 65;
+        return bounded_response_error(connection);
     }
     remaining = stderr_bytes;
     while (remaining != 0) {
@@ -1584,6 +1596,7 @@ static void usage(void) {
     fprintf(stderr,
             "usage:\n"
             "  crawlspace --version\n"
+            "  crawlspace --build-id\n"
             "  crawlspace serve TOKEN_FILE [PORT]\n"
             "  crawlspace discover [EXPECTED_DAEMON_ID]\n"
             "  crawlspace identify [EXPECTED_DAEMON_ID]\n"
@@ -1596,6 +1609,11 @@ int main(int argc, char **argv) {
 
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {
         printf("crawlspace transport=2 discovery=1\n");
+        return 0;
+    }
+
+    if (argc == 2 && strcmp(argv[1], "--build-id") == 0) {
+        puts(CRAWLSPACE_BUILD_ID);
         return 0;
     }
 

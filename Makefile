@@ -23,6 +23,7 @@ $(HOST_TEST): tests/protocol_test.c | $(HOST_BUILD)
 test: $(HOST_BINARY) $(HOST_TEST)
 	$(HOST_TEST) $(HOST_BINARY)
 	$(HOST_BINARY) --version | grep -Fx 'crawlspace transport=2 discovery=1'
+	$(HOST_BINARY) --build-id | grep -Fx '$(BUILD_ID)'
 
 clean:
 	rm -rf $(HOST_BUILD)

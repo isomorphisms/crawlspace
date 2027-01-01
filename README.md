@@ -75,6 +75,7 @@ authorization_scope=local-bearer-token
 capability=crawlspace.discovery.v1
 capability=crawlspace.run.absolute-path.v1
 capability=crawlspace.runtime-identity.v1
+capability=crawlspace.run-bounded.v1
 ```
 
 For the identity of the process that owns the listening control plane:
@@ -98,6 +99,12 @@ daemon_role=native-command-bridge
 build_id=81587108d3eab33cec5f1470ac86d0c453f1ff1b
 authorization_scope=local-bearer-token
 ```
+
+Check the local client with `crawlspace --build-id` and the live daemon
+with `crawlspace identify`. Both must match the packaged revision. Discovery
+lists the daemon's capabilities. An older client may print that list even
+when it cannot issue the corresponding command. The protocol version alone
+does not distinguish those clients.
 
 The random start identity is a continuity marker. The build ID identifies the
 compiled Crawl Space source. Neither field claims that an installed Shizuku

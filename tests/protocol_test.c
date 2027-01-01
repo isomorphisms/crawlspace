@@ -12,6 +12,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define OUTPUT_BYTES 8192
@@ -416,12 +417,39 @@ static pid_t start_stall_server(int port) {
     return child;
 }
 
+static uint64_t elapsed_clock_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) fail("monotonic clock");
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 int main(int argc, char **argv) {
     if (argc == 1) {
         usleep(350000);
         return 0;
     }
     if (argc != 2) fail("usage: protocol_test CRAWLSPACE_BINARY");
+    if (strcmp(argv[1], "--closed-streams") == 0) {
+        close(STDOUT_FILENO);
+        close(STDERR_FILENO);
+        sleep(2);
+        return 0;
+    }
+    if (strcmp(argv[1], "--inherited-streams") == 0) {
+        pid_t worker = fork();
+        if (worker < 0) fail("fork pipe holder");
+        if (worker == 0) sleep(2);
+        return 0;
+    }
+    if (strcmp(argv[1], "--volume") == 0) {
+        char block[4096];
+        memset(block, 'x', sizeof(block));
+        for (int i = 0; i < 128; ++i) {
+            if (write_all(STDOUT_FILENO, block, sizeof(block)) ||
+                write_all(STDERR_FILENO, block, sizeof(block))) return 1;
+        }
+        return 0;
+    }
 
     char directory[] = "/tmp/crawlspace-protocol-XXXXXX";
     if (mkdtemp(directory) == NULL) fail("make temporary directory");
@@ -534,18 +562,44 @@ int main(int argc, char **argv) {
     expect_contains(bounded_stderr, "bounded stdout truncated at 4 bytes");
     expect_contains(bounded_stderr, "bounded stderr truncated at 5 bytes");
 
-    const char *timeout_args[] = {
-        "run-bounded", "100", "64", "64", bounded_path, "timeout"
+    const char *cases[] = {"timeout", "--closed-streams", "--inherited-streams"};
+    int missed_deadline = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const char *timeout_args[] = {
+            "run-bounded", "100", "64", "64", i ? test_binary : bounded_path, cases[i]
+        };
+        uint64_t start = elapsed_clock_ms();
+        bounded_status = run_client_two_streams(
+            argv[1], token_path, port,
+            timeout_args, sizeof(timeout_args) / sizeof(timeout_args[0]),
+            bounded_stdout, bounded_stderr);
+        uint64_t elapsed = elapsed_clock_ms() - start;
+        fprintf(stderr, "100 ms %s: %llu ms, status %d\n", cases[i],
+                (unsigned long long)elapsed, bounded_status);
+        if (bounded_status != 124 || elapsed < 90 || elapsed >= 1000 ||
+            bounded_stdout[0] || !strstr(bounded_stderr, "bounded command timed out")) {
+            missed_deadline = 1;
+        }
+    }
+    if (missed_deadline) fail("bounded execution deadline");
+
+    const char *volume_args[] = {
+        "run-bounded", "1500", "0", "4", test_binary, "--volume"
     };
     bounded_status = run_client_two_streams(
-        argv[1], token_path, port,
-        timeout_args, sizeof(timeout_args) / sizeof(timeout_args[0]),
-        bounded_stdout, bounded_stderr);
-    if (bounded_status != 124) fail("bounded timeout exit status");
-    if (strstr(bounded_stdout, "late") != NULL) {
-        fail("bounded timeout allowed late output");
+        argv[1], token_path, port, volume_args,
+        sizeof(volume_args) / sizeof(volume_args[0]), bounded_stdout, bounded_stderr);
+    if (bounded_status != 75 || bounded_stdout[0] || strncmp(bounded_stderr, "xxxx", 4)) {
+        fail("bounded simultaneous overflow");
     }
-    expect_contains(bounded_stderr, "bounded command timed out");
+    expect_contains(bounded_stderr, "bounded stdout truncated at 0 bytes");
+    expect_contains(bounded_stderr, "bounded stderr truncated at 4 bytes");
+
+    const char *relative_args[] = {"run-bounded", "500", "0", "0", "relative"};
+    bounded_status = run_client_two_streams(
+        argv[1], token_path, port, relative_args,
+        sizeof(relative_args) / sizeof(relative_args[0]), bounded_stdout, bounded_stderr);
+    if (bounded_status != 126 || bounded_stdout[0]) fail("bounded relative path");
 
     if (run_client(argv[1], token_path, port, "500", "discover", NULL,
                    output) != 0) {
@@ -627,6 +681,19 @@ int main(int argc, char **argv) {
     if (run_client(argv[1], token_path, port, "100", "discover", NULL,
                    output) != 124) fail("timeout exit status");
     expect_contains(output, "status=unavailable\nreason=timeout\n");
+    stop_child(stall);
+
+    port = reserve_port();
+    stall = start_stall_server(port);
+    const char *idle_args[] = {"run-bounded", "100", "0", "0", "/usr/bin/true"};
+    uint64_t idle_start = elapsed_clock_ms();
+    bounded_status = run_client_two_streams(
+        argv[1], token_path, port, idle_args,
+        sizeof(idle_args) / sizeof(idle_args[0]), bounded_stdout, bounded_stderr);
+    if (bounded_status != 125 || elapsed_clock_ms() - idle_start >= 1500) {
+        fail("bounded transport idle timeout");
+    }
+    expect_contains(bounded_stderr, "bounded response timed out");
     stop_child(stall);
 
     unlink(slow_marker);

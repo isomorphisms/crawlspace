@@ -178,7 +178,7 @@ protocol does not interpolate them into a shell program.
 The successful response starts with `CSR3`, status `0`, schema version `1`,
 flags, remote exit status, counted stdout, and counted stderr. Flags are:
 
-- bit 0: execution exceeded its requested timeout and was killed;
+- bit 0: the deadline expired during execution or output collection;
 - bit 1: stdout exceeded the retained prefix;
 - bit 2: stderr exceeded the retained prefix.
 
@@ -186,6 +186,14 @@ The daemon continues draining output after a retained prefix fills so a noisy
 child cannot deadlock merely because its output limit was reached. The client
 returns 124 for timeout and 75 when either stream was truncated; otherwise it
 returns the remote exit status.
+
+The same deadline covers the direct child and both pipes. A child may close
+its streams before it exits, or exit while descendants still hold the pipes.
+At the deadline the handler stops collecting output and targets only its
+own unreaped direct child. Descendants may survive. The timeout does not
+promise process-tree cancellation. During the response, the client allows
+the worker timeout plus `CRAWLSPACE_TIMEOUT_MS` for each idle socket wait.
+Transport failure (125) leaves the operation's result unknown.
 
 CLI form:
 
