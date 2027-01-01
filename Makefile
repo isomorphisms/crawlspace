@@ -31,7 +31,7 @@ clean:
 # Isolated from the Android command bridge. Build the actual append-fat
 # userspace library with ICK, including its literal integer division.
 APPENDFAT_ROOT ?= .appendfat
-TTL_CC = "$(ICK)" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -pthread -Isrc -I"$(APPENDFAT_ROOT)/lib"
+TTL_CC = "$(ICK)" $(TTL_FLAGS) -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -pthread -Isrc -I"$(APPENDFAT_ROOT)/lib"
 TTL_LIB = src/ttl.c "$(APPENDFAT_ROOT)/lib/appendfat_arena.c"
 
 .PHONY: ttl ttl-test
@@ -47,7 +47,7 @@ ttl-test: ttl
 	$(TTL_CC) tests/ttl_worker_test.c -o $(HOST_BUILD)/ttl_worker_test
 	$(HOST_BUILD)/ttl_test
 	$(HOST_BUILD)/ttl_fault_test
-	$(TTL_CC) $(TTL_LIB) tests/ttl_span_test.c -Wl,--wrap=clock_gettime -o $(HOST_BUILD)/ttl_span_test
+	$(TTL_CC) $(TTL_LIB) tests/ttl_span_test.c -Wl,--wrap=clock_gettime,--wrap=malloc,--wrap=realloc -o $(HOST_BUILD)/ttl_span_test
 	$(HOST_BUILD)/ttl_span_test
 	timeout 15 $(HOST_BUILD)/ttl_worker_test "$(abspath $(HOST_BUILD)/ttl_worker)"
 	$(TTL_CC) -Dmain=ttl_worker_main -c src/ttl_worker.c -o $(HOST_BUILD)/ttl_worker_main.o

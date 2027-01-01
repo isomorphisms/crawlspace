@@ -44,3 +44,9 @@ jobs:
           ICK: ${{ steps.ick.outputs.compiler }}
         run: |
           make ttl-compare
+      - name: Check memory safety and arithmetic with ICK
+        env:
+          ICK: ${{ steps.ick.outputs.compiler }}
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: make ttl-test TTL_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -no-pie"

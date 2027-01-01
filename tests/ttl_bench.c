@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 enum { prices = 1000, hour_ms = 3600000, trials = 11, budget = 4096 };
-enum pattern { equal, staggered, jitter };
+enum pattern { equal, staggered, jitter, descending };
 enum phase { fill, read_all, refresh, halfway, survivors, refill, empty, phases };
 static const char *const names[] = {
     "put", "get", "refresh", "sweep_499.5ms", "sweep_1s", "refill", "drain"
@@ -70,12 +70,18 @@ static void check(ttl_store *s, uint64_t id, const unsigned char *expected) {
 }
 
 static void run(unsigned trial, uint32_t ram, enum pattern pattern) {
-    long schedule[prices];
+    long schedule[prices], due[prices];
+    uint32_t lifetime[prices];
+    /* For the descending control, publish together and vary only TTL.
+     * Keep the same set of deadlines and the same placement as staggered. */
+    uint32_t threshold = pattern == descending ? hour_ms + prices - 1 : hour_ms;
     for (unsigned i = 0; i < prices; ++i) {
-        schedule[i] = pattern == equal ? 0 : 1000000L * i;
+        schedule[i] = pattern == equal || pattern == descending ? 0 : 1000000L * i;
         if (pattern == jitter) schedule[i] += (i * i) % 1009;
+        lifetime[i] = pattern == descending ? threshold - i : hour_ms;
+        due[i] = schedule[i] + (long)(lifetime[i] - hour_ms) * 1000000L;
     }
-    ttl_store *s = ttl_open(directory, ram, budget, hour_ms);
+    ttl_store *s = ttl_open(directory, ram, budget, threshold);
     assert(s);
     assert(!__real_clock_gettime(CLOCK_BOOTTIME, &now));
     time_t origin = ++now.tv_sec;
@@ -85,7 +91,7 @@ static void run(unsigned trial, uint32_t ram, enum pattern pattern) {
     uint64_t start = ticks();
     for (unsigned i = 0; i < prices; ++i) {
         now.tv_nsec = schedule[i];
-        assert(!ttl_put(s, values[i], 2, hour_ms, &ids[i]));
+        assert(!ttl_put(s, values[i], 2, lifetime[i], &ids[i]));
     }
     record(s, trial, fill, start, prices);
     start = ticks();
@@ -103,7 +109,7 @@ static void run(unsigned trial, uint32_t ram, enum pattern pattern) {
     now = (struct timespec){origin + 3600, 499500000};
     sweep(s, trial, halfway, pattern == equal ? 1 : 501);
     for (unsigned i = 0; i < prices; ++i)
-        check(s, ids[i], schedule[i] > now.tv_nsec ? values[i] : NULL);
+        check(s, ids[i], due[i] > now.tv_nsec ? values[i] : NULL);
     check(s, replacement, fresh);
     now = (struct timespec){origin + 3601, 0};
     sweep(s, trial, survivors, 1);
@@ -112,7 +118,7 @@ static void run(unsigned trial, uint32_t ram, enum pattern pattern) {
     start = ticks();
     for (unsigned i = 1; i < prices; ++i) {
         now.tv_nsec = schedule[i];
-        assert(!ttl_put(s, values[i], 2, hour_ms, &reused[i]));
+        assert(!ttl_put(s, values[i], 2, lifetime[i], &reused[i]));
     }
     record(s, trial, refill, start, prices);
     for (unsigned i = 0; i < prices; ++i) {
@@ -127,16 +133,19 @@ static void run(unsigned trial, uint32_t ram, enum pattern pattern) {
     check(s, replacement, fresh);
     ++now.tv_nsec;
     check(s, replacement, NULL);
-    now = (struct timespec){origin + 7200, 999999999};
-    if (pattern == equal)
+    if (pattern == equal) {
+        now = (struct timespec){origin + 7200, 999999999};
         for (unsigned i = 1; i < prices; ++i) check(s, reused[i], values[i]);
-    now = (struct timespec){origin + 7201, 0};
-    for (unsigned i = 1; i < prices; ++i) {
+        now = (struct timespec){origin + 7201, 0};
+    }
+    for (unsigned k = 1; k < prices; ++k) {
+        unsigned i = pattern == descending ? prices - k : k;
         if (pattern != equal) {
-            now.tv_nsec = schedule[i] - 1;
+            now = due[i] ? (struct timespec){origin + 7201, due[i] - 1}
+                         : (struct timespec){origin + 7200, 999999999};
             check(s, reused[i], values[i]);
+            now = (struct timespec){origin + 7201, due[i]};
         }
-        now.tv_nsec = schedule[i];
         check(s, reused[i], NULL);
     }
     now = (struct timespec){origin + 7202, 0};
@@ -150,7 +159,7 @@ static int compare(const void *a, const void *b) {
 }
 
 static void measure(const char *policy, uint32_t ram, enum pattern pattern) {
-    const char *patterns[] = {"equal", "staggered", "jitter"};
+    const char *patterns[] = {"equal", "staggered", "jitter", "descending"};
     for (unsigned i = 0; i < trials; ++i) run(i, ram, pattern);
     for (unsigned p = 0; p < phases; ++p) {
         qsort(elapsed[p], trials, sizeof(uint64_t), compare);
@@ -170,7 +179,7 @@ int main(void) {
     }
     puts("policy\tpattern\tphase\tobjects\tram_bytes\tfile_bytes\treserved_bytes"
          "\tindex_bytes\tcalls\tmedian_ns_per_call");
-    for (enum pattern p = equal; p <= jitter; ++p) {
+    for (enum pattern p = equal; p <= descending; ++p) {
         measure("ample", 4096, p);
         measure("limited", 1000, p);
         measure("file", 0, p);

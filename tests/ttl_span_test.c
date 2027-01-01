@@ -84,6 +84,82 @@ static void boundaries(int ram) {
     ttl_close(s);
 }
 
+/* Fail only the calling thread's metadata allocations, with payloads on file. */
+static _Thread_local unsigned fail_malloc, fail_realloc;
+void *__real_malloc(size_t);
+void *__real_realloc(void *, size_t);
+void *__wrap_malloc(size_t bytes) {
+    if (fail_malloc && !--fail_malloc) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_malloc(bytes);
+}
+void *__wrap_realloc(void *ptr, size_t bytes) {
+    if (fail_realloc && !--fail_realloc) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return __real_realloc(ptr, bytes);
+}
+
+static void interrupted_conversion(void) {
+    ttl_store *s = ttl_open(directory, 0, arena, hour);
+    assert(s);
+    at(0);
+    uint64_t a = put(s, 10, hour);
+    at(1);
+    uint64_t b = put(s, 11, hour);
+    at(3);
+    uint16_t value = 12;
+    uint64_t unpublished = 0;
+    /* The first nonuniform step needs a delta table. Also refuse the
+     * fallback singleton slot after its bytes were staged. */
+    fail_malloc = 2;
+    fail_realloc = 1;
+    assert(ttl_put(s, &value, sizeof(value), hour, &unpublished) < 0 && errno == ENOMEM);
+    assert(!unpublished && !fail_malloc && !fail_realloc);
+    sweep(s, 2, 0);
+    check(s, a, 10);
+    check(s, b, 11);
+    uint64_t c = put(s, 13, hour);
+    assert(c == b + 1);
+    at(hour_ns + 1);
+    check(s, a, -1);
+    check(s, b, -1);
+    check(s, c, 13);
+    ttl_close(s);
+}
+
+static void shrink(int ram) {
+    ttl_store *s = ttl_open(directory, ram ? arena : 0, ram ? 0 : arena, hour);
+    assert(s);
+    uint64_t ids[1024];
+    for (unsigned i = 0; i < 1024; ++i) {
+        at(i * i);
+        ids[i] = put(s, i, hour);
+    }
+    struct ttl_stats full, small;
+    assert(!ttl_stats(s, &full));
+    assert(full.index_bytes < 16 * 1024);
+    /* Missing memory for a smaller vector cannot prevent reclamation. */
+    fail_malloc = 1;
+    at(hour_ns + 1020 * 1020);
+    sweep(s, 3, ram ? 6 : 0);
+    assert(!fail_malloc);
+    check(s, ids[1021], 1021);
+    at(hour_ns + 1021 * 1021);
+    sweep(s, 2, ram ? 4 : 0);
+    assert(!ttl_stats(s, &small) && small.index_bytes < 128);
+    for (int i = 0; i < 1024; ++i) check(s, ids[i], i < 1022 ? -1 : i);
+    at(hour_ns + 1022 * 1022);
+    sweep(s, 1, ram ? 2 : 0);
+    check(s, ids[1023], 1023);
+    at(hour_ns + 1023 * 1023);
+    sweep(s, 0, 0);
+    ttl_close(s);
+}
+
 static void reuse(void) {
     /* Fill RAM, then fill the file between two longer-lived prices.
      * Expire 1,023 file entries, leaving a live suffix across a span boundary. */
@@ -118,6 +194,9 @@ int main(void) {
     origin = now.tv_sec + 1;
     boundaries(0);
     boundaries(1);
+    interrupted_conversion();
+    shrink(0);
+    shrink(1);
     reuse();
     assert(!rmdir(directory));
     puts("PASS: exact nanosecond span boundaries, live suffixes and full file reuse");
