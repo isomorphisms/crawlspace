@@ -16,7 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { slots = 256, quantum = 4096, ns_per_second = 1000000000 };
+enum { slots = 1024, quantum = 4096, ns_per_second = 1000000000 };
 
 struct object {
     uint64_t id, deadline;
@@ -33,7 +33,8 @@ struct ttl_store {
     uint64_t last_id, armed;
     struct ttl_stats usage;
     /* Sorted file extents, followed by memory objects. */
-    struct object objects[slots];
+    struct object *objects;
+    uint32_t capacity;
 };
 
 static int reject(int error) {
@@ -58,7 +59,12 @@ static int set_deadline(ttl_store *s, uint64_t deadline) {
     return 0;
 }
 
-static void release_empty_file(ttl_store *s) {
+static void release_unused(ttl_store *s) {
+    if (!s->usage.objects) {
+        free(s->objects);
+        s->objects = NULL;
+        s->capacity = 0;
+    }
     if (s->file >= 0 && s->usage.file_bytes == 0) {
         close(s->file);
         s->file = -1;
@@ -86,7 +92,7 @@ static uint64_t expire(ttl_store *s, uint64_t now) {
         }
     }
     s->usage.objects = kept;
-    release_empty_file(s);
+    release_unused(s);
     return next;
 }
 
@@ -248,13 +254,21 @@ static int put_locked(ttl_store *s, const void *data, uint32_t bytes,
     if (s->usage.objects == slots) return reject(ENOSPC);
     if (s->last_id == UINT64_MAX) return reject(EOVERFLOW);
 
+    /* Grow only for live objects. A packed batch needs one slot. */
+    if (s->usage.objects == s->capacity) {
+        uint32_t capacity = s->capacity ? 2 * s->capacity : 1;
+        struct object *objects = realloc(s->objects, capacity * sizeof(*objects));
+        if (!objects) return -1;
+        s->objects = objects;
+        s->capacity = capacity;
+    }
     struct object o = {.length = bytes};
     uint32_t index = s->usage.objects;
     if ((!s->file_limit || lifetime_ms <= s->threshold) &&
         bytes <= s->ram_limit - s->usage.ram_bytes) {
         o.ram = malloc(bytes);
         if (o.ram) memcpy(o.ram, data, bytes);
-        else if (!s->file_limit) return -1;
+        else if (!s->file_limit) goto fail;
     }
     if (!o.ram && stage_file(s, &o, data, &index) < 0) goto fail;
     if (boot_ns(&now) < 0) goto fail;
@@ -263,8 +277,9 @@ static int put_locked(ttl_store *s, const void *data, uint32_t bytes,
         goto fail;
 
     o.id = ++s->last_id;
-    memmove(&s->objects[index + 1], &s->objects[index],
-            (s->usage.objects - index) * sizeof(o));
+    if (index < s->usage.objects)
+        memmove(&s->objects[index + 1], &s->objects[index],
+                (s->usage.objects - index) * sizeof(o));
     s->objects[index] = o;
     ++s->usage.objects;
     if (o.ram) s->usage.ram_bytes += bytes;
@@ -275,7 +290,7 @@ static int put_locked(ttl_store *s, const void *data, uint32_t bytes,
 fail: {
         int error = errno;
         free(o.ram);
-        release_empty_file(s);
+        release_unused(s);
         return reject(error);
     }
 }
@@ -321,6 +336,7 @@ int ttl_stats(ttl_store *s, struct ttl_stats *out) {
     pthread_mutex_lock(&s->lock);
     int error = s->error;
     *out = s->usage;
+    out->index_bytes = (uint32_t)(s->capacity * sizeof(struct object));
     pthread_mutex_unlock(&s->lock);
     return error ? reject(error) : 0;
 }

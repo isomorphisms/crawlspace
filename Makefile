@@ -48,3 +48,8 @@ ttl-test: ttl
 	$(HOST_BUILD)/ttl_test
 	$(HOST_BUILD)/ttl_fault_test
 	timeout 15 $(HOST_BUILD)/ttl_worker_test "$(abspath $(HOST_BUILD)/ttl_worker)"
+	$(TTL_CC) -Dmain=ttl_worker_main -c src/ttl_worker.c -o $(HOST_BUILD)/ttl_worker_main.o
+	$(TTL_CC) $(TTL_LIB) $(HOST_BUILD)/ttl_worker_main.o tests/ttl_prices.c -Wl,--wrap=clock_gettime,--wrap=ttl_open,--wrap=ttl_stats -o $(HOST_BUILD)/ttl_prices
+	$(TTL_CC) $(TTL_LIB) tests/ttl_reuse_probe.c -o $(HOST_BUILD)/ttl_reuse_probe
+	timeout 20 $(HOST_BUILD)/ttl_prices
+	timeout 10 $(HOST_BUILD)/ttl_reuse_probe

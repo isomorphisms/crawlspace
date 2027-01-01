@@ -45,7 +45,9 @@ Its initial experimental policy keeps objects with lifetimes up to 10 seconds
 in RAM while they fit in a 256 KiB payload budget. It places longer-lived
 objects and overflow in a file with a 4 MiB limit. These values are testable
 policy choices, not device tuning. Metadata, allocator and transfer buffers
-are additional. An ordered table of 256 records bounds scans and memory.
+are additional. An ordered index starts empty, doubles when full up to 1,024
+records and is released when the last object expires. The C stats API reports
+allocated index bytes separately from payload counts.
 When slots run out or no contiguous file extent fits, PUT fails with ENOSPC.
 Live data stays in place.
 
@@ -57,6 +59,62 @@ When the final file object expires the worker closes the descriptor, releasing
 the whole reservation. Partial expansion errors publish no object. Expiration
 does not guarantee secure erasure. A process crash between creation and
 unlink can leave an empty file.
+
+## One hour of prices
+
+[The price test](../tests/ttl_prices.c) submits 1,000 two-byte values with
+a one-hour lifetime and syncs a separate history file. The writer exits.
+New processes use the same worker through pipes. One checks the values
+and submits a fresh price with a new ID one millisecond before expiry.
+The next checks the exact deadline. The last checks after all original
+deadlines. None can read expired records. The fresh ID and independently
+reopened history still work. A refresh is a new object, with the mapping
+from price to ID left to the caller.
+
+The test advances a controlled boot clock for lookups. It does not simulate
+a phone suspending or claim an hour of real elapsed time. The independent
+idle-release test uses a live timer. Test-only owner budgets give the same
+one-hour requests 4,096, 1,000 or zero bytes of available RAM, with 4,096
+file bytes in each case. These reproduce capacity limits without claiming
+to exhaust system memory. An object must fit entirely in one tier.
+
+On a Linux x86-64 host the 2,000 payload bytes produced these measurements.
+Index sizes count the allocated record array, excluding payload, allocator
+overhead, buffers and process memory.
+
+| Batches, 1 ms apart | Index bytes | RAM bytes with a 1,000-byte budget | File bytes with that budget |
+| ---: | ---: | ---: | ---: |
+| 1 | 32 | 0 | 2,000 |
+| 100 | 4,096 | 1,000 | 1,000 |
+| 1,000 | 32,768 | 1,000 | 1,000 |
+
+Batching is appropriate when all values expire together. It changes the
+expiry of independently refreshed values if the caller rounds deadlines.
+
+## What the next writer can reuse
+
+[The mixed-lifetime test](../tests/ttl_reuse_probe.c) fills 12 KiB with
+A, B and C. B expires after 500 ms. D has the same size as B. The ordinary
+file comparison counts named bytes, unlinks B explicitly and keeps an
+earlier reader open. The worker uses a timer. It takes no deletion request.
+On host ext4 and tmpfs, each using 4 KiB blocks, the results were the same.
+
+| Observation | Separate files, old B reader open | File managed by worker |
+| --- | ---: | ---: |
+| Live bytes after B expires | 8,192 | 8,192 |
+| Bytes available to D within the 12 KiB budget | 4,096 | 4,096 |
+| Blocks returned at B expiry | 0 | 0 |
+| Allocated bytes after D | 16,384 | 12,288 |
+
+The old file descriptor could still read B. The worker rejected B's old ID
+both before and after reuse. D occupied the former B offset. A and C remained
+readable by their original IDs without relocation. The test observes inode
+block counts in 512-byte units, not physical flash writes. A and C live
+longer than B but are still volatile. These measurements do not establish
+restart recovery, hot removal behavior, a retained-object store, or FAT
+kernel semantics. The remaining experiments are tracked in
+[issue 17](https://github.com/isomorphisms/crawlspace/issues/17) and
+[issue 18](https://github.com/isomorphisms/crawlspace/issues/18).
 
 ## Reproduction
 

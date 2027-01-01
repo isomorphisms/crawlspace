@@ -50,6 +50,7 @@ static void expect_usage(ttl_store *store, uint32_t objects, uint32_t ram, uint3
     CHECK(snapshot.ram_bytes == ram && snapshot.file_bytes == file);
     CHECK(snapshot.reserved_bytes >= file && snapshot.reserved_bytes <= file_limit);
     if (!file) CHECK(snapshot.reserved_bytes == 0);
+    if (!objects) CHECK(snapshot.index_bytes == 0);
 }
 
 /* Look only at descriptors for this test directory. This observes release
@@ -188,9 +189,32 @@ static void idle_expiry(const char *directory) {
     CHECK(spill_count(directory) == 0);
 }
 
+static void index_capacity(const char *directory) {
+    ttl_store *store = ttl_open(directory, 8192, 0, 0);
+    CHECK(store);
+    uint64_t ids[1024];
+    struct ttl_stats usage;
+    CHECK(!ttl_stats(store, &usage) && usage.index_bytes == 0);
+    for (size_t i = 0; i < 1024; ++i) {
+        unsigned char value = (unsigned char)i;
+        ids[i] = put(store, &value, 1, long_life);
+        if (i) CHECK(ids[i] > ids[i - 1]);
+        if (i == 0) CHECK(!ttl_stats(store, &usage) && usage.index_bytes <= 32);
+    }
+    uint64_t extra;
+    REJECT(ttl_put(store, sample, 1, long_life, &extra), ENOSPC);
+    expect_usage(store, 1024, 1024, 0);
+    for (size_t i = 0; i < 1024; ++i) {
+        unsigned char value = (unsigned char)i;
+        expect_bytes(store, ids[i], &value, 1);
+    }
+    ttl_close(store);
+}
+
 int main(void) {
     char directory[] = "/tmp/crawlspace-ttl-XXXXXX";
     CHECK(mkdtemp(directory) != NULL);
+    index_capacity(directory);
     mixed(directory);
     unavailable_spill(directory);
     reuse_middle(directory);

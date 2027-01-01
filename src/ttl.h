@@ -6,7 +6,7 @@
 typedef struct ttl_store ttl_store;
 
 struct ttl_stats {
-    uint32_t objects, ram_bytes, file_bytes, reserved_bytes;
+    uint32_t objects, ram_bytes, file_bytes, reserved_bytes, index_bytes;
 };
 
 /* A single owner sets policy. directory is a private absolute path.
