@@ -45,11 +45,12 @@ Its initial experimental policy keeps objects with lifetimes up to 10 seconds
 in RAM while they fit in a 256 KiB payload budget. It places longer-lived
 objects and overflow in a file with a 4 MiB limit. These values are testable
 policy choices, not device tuning. Metadata, allocator and transfer buffers
-are additional. An ordered index starts empty, doubles when full up to 1,024
-records and is released when the last object expires. The C stats API reports
-allocated index bytes separately from payload counts.
-When slots run out or no contiguous file extent fits, PUT fails with ENOSPC.
-Live data stays in place.
+are additional. The [ordered index](ttl-index.md) holds up to 65,536 live
+objects. It shares metadata for adjacent records where doing so preserves
+every deadline. The C stats API reports allocated index bytes separately
+from payload counts. Expiring the last object releases the entire index.
+If the object limit is reached or no contiguous file extent fits, PUT
+fails with ENOSPC. Live payloads stay in place.
 
 The worker immediately unlinks its new private scratch file before writing
 any object. It uses [append-fat's reserve function](https://github.com/isomorphisms/sd-card-append-fat/blob/94fcbbfabd7597bbd2d13ad9b8784a4e2f6bb31e/lib/appendfat_arena.c)
@@ -78,18 +79,22 @@ one-hour requests 4,096, 1,000 or zero bytes of available RAM, with 4,096
 file bytes in each case. These reproduce capacity limits without claiming
 to exhaust system memory. An object must fit entirely in one tier.
 
-On a Linux x86-64 host the 2,000 payload bytes produced these measurements.
-Index sizes count the allocated record array, excluding payload, allocator
-overhead, buffers and process memory.
+On the Linux x86-64 runner the 2,000 payload bytes produced the following
+allocated index sizes. This includes spare capacity, RAM pointers and any
+timing tables. It excludes the payload, fixed store, allocator overhead,
+transfer buffers and other process memory.
 
-| Batches, 1 ms apart | Index bytes | RAM bytes with a 1,000-byte budget | File bytes with that budget |
-| ---: | ---: | ---: | ---: |
-| 1 | 32 | 0 | 2,000 |
-| 100 | 4,096 | 1,000 | 1,000 |
-| 1,000 | 32,768 | 1,000 | 1,000 |
+| PUTs, 1 ms apart | Old index, any tier | New, ample RAM | New, 1,000 B RAM | New, file only |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 32 | 32 | 32 | 32 |
+| 100 | 4,096 | 1,072 | 608 | 48 |
+| 1,000 | 32,768 | 8,240 | 4,192 | 48 |
 
-Batching is appropriate when all values expire together. It changes the
-expiry of independently refreshed values if the caller rounds deadlines.
+With the 1,000-byte RAM budget a single 2,000-byte object goes to file.
+At 100 or 1,000 PUTs each tier holds 1,000 payload bytes. Only the last
+row gives every price its own ID and deadline. All three policies use
+the same request format. See the [comparison](ttl-index.md) for uneven
+timing, unrelated deadlines, operation costs and reclamation.
 
 ## What the next writer can reuse
 
