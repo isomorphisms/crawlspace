@@ -20,9 +20,16 @@ crawlspace daemon       uid=2000(shell)
 
 The interface is meant to survive later changes underneath it. A rooted or boot-integrated version can start the same daemon with greater privilege instead of requiring ADB.
 
+## Volatile storage
+
+The [TTL worker](docs/ttl.md) accepts bytes and a lifetime over private pipes.
+It selects RAM or an append-fat backed file and releases expired space even
+when the caller is idle. This Linux userspace experiment runs independently
+of the Android bridge.
+
 ## Build
 
-The implementation is one small C program. There is no Android app or Gradle project.
+The Android bridge is one small C program. There is no Android app or Gradle project.
 
 With an Android NDK installed:
 

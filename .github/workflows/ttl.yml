@@ -1,0 +1,40 @@
+name: TTL storage with append-fat
+on:
+  pull_request:
+    paths:
+      - 'src/ttl*'
+      - 'tests/ttl*'
+      - 'tests/appendfat.sha256'
+      - 'Makefile'
+      - '.github/workflows/ttl.yml'
+  push:
+    branches: [crawlspace]
+    paths:
+      - 'src/ttl*'
+      - 'tests/ttl*'
+      - 'tests/appendfat.sha256'
+      - 'Makefile'
+      - '.github/workflows/ttl.yml'
+permissions:
+  contents: read
+jobs:
+  ttl:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: isomorphisms/sd-card-append-fat
+          ref: 94fcbbfabd7597bbd2d13ad9b8784a4e2f6bb31e
+          path: .appendfat
+          sparse-checkout: lib
+          persist-credentials: false
+      - id: ick
+        uses: isomorphisms/ai-ci/ick-host@015cc7901ae0b3ad262b476f24e129b53c56db95
+      - name: Exercise expiration, allocation failures and worker protocol
+        env:
+          ICK: ${{ steps.ick.outputs.compiler }}
+        run: make ttl-test

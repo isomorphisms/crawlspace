@@ -27,3 +27,24 @@ test: $(HOST_BINARY) $(HOST_TEST)
 
 clean:
 	rm -rf $(HOST_BUILD)
+
+# Isolated from the Android command bridge. Build the actual append-fat
+# userspace library with ICK, including its literal integer division.
+APPENDFAT_ROOT ?= .appendfat
+TTL_CC = "$(ICK)" -fno-link-libatomic -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -pthread -Isrc -I"$(APPENDFAT_ROOT)/lib"
+TTL_LIB = src/ttl.c "$(APPENDFAT_ROOT)/lib/appendfat_arena.c"
+
+.PHONY: ttl ttl-test
+
+ttl: | $(HOST_BUILD)
+	test -x "$(ICK)"
+	cd "$(APPENDFAT_ROOT)" && sha256sum -c --strict "$(CURDIR)/tests/appendfat.sha256"
+	$(TTL_CC) $(TTL_LIB) src/ttl_worker.c -o $(HOST_BUILD)/ttl_worker
+
+ttl-test: ttl
+	$(TTL_CC) $(TTL_LIB) tests/ttl_test.c -o $(HOST_BUILD)/ttl_test
+	$(TTL_CC) $(TTL_LIB) tests/ttl_fault_test.c -Wl,--wrap=pwrite64,--wrap=clock_gettime -o $(HOST_BUILD)/ttl_fault_test
+	$(TTL_CC) tests/ttl_worker_test.c -o $(HOST_BUILD)/ttl_worker_test
+	$(HOST_BUILD)/ttl_test
+	$(HOST_BUILD)/ttl_fault_test
+	timeout 15 $(HOST_BUILD)/ttl_worker_test "$(abspath $(HOST_BUILD)/ttl_worker)"
